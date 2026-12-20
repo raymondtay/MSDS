@@ -1,0 +1,591 @@
+---
+title: "Stationary Distributions of Markov Chains: a step-by-step tutorial in R"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: kable
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, comment = "##", fig.width = 7, fig.height = 4)
+options(digits = 6)
+set.seed(2026)
+```
+
+Every number in this document was produced by running the code shown. Base R only, no extra packages, so any chunk can be pasted into a fresh R session (run them in order: later chunks reuse earlier functions). This is the companion to the *Limiting Distributions* tutorial: that one asks "where does the chain end up?", this one asks "which distributions does the chain leave unchanged, how do we compute them reliably, and what do they tell us?"
+
+**References** (cited by number in the text). Every theorem number below was checked against the text of the book or paper:
+
+- [LPW] D. A. Levin, Y. Peres, E. L. Wilmer, *Markov Chains and Mixing Times*, 2nd ed., AMS, 2017. Free PDF from the authors: <https://pages.uoregon.edu/dlevin/MARKOV/>.
+- [GTH] W. K. Grassmann, M. I. Taksar, D. P. Heyman, "Regenerative analysis and steady state distributions for Markov chains", *Operations Research* 33(5), 1107–1116, 1985. <https://doi.org/10.1287/opre.33.5.1107>.
+
+Where a result is not taken from these sources, the text proves it in a few lines and then checks it numerically.
+
+# The definition, and what it means
+
+Let $P$ be a $k\times k$ transition matrix, $P_{ij} = \Pr(X_{n+1}=j\mid X_n=i)$. A **stationary distribution** is a row vector $\pi$ with
+
+$$\pi P = \pi,\qquad \pi_i \ge 0,\qquad \sum_i \pi_i = 1 .$$
+
+Since $\Pr(X_1 = j) = \sum_i \Pr(X_0=i)P_{ij}$, the equation says: **if $X_0 \sim \pi$ then $X_1 \sim \pi$, and by induction $X_n \sim \pi$ for every $n$.** The chain still moves; only the distribution of where it is stays fixed.
+
+Our running example is a four-brand market. Each month a customer keeps their brand or switches.
+
+```{r}
+brands <- c("A", "B", "C", "D")
+P <- matrix(c(0.7, 0.1, 0.1, 0.1,
+              0.2, 0.6, 0.1, 0.1,
+              0.1, 0.2, 0.5, 0.2,
+              0.1, 0.1, 0.3, 0.5),
+            nrow = 4, byrow = TRUE, dimnames = list(brands, brands))
+P
+is_stochastic <- function(P, tol = 1e-12)
+  nrow(P) == ncol(P) && all(P >= 0) && all(abs(rowSums(P) - 1) < tol)
+is_stochastic(P)
+```
+
+# Step 1: Solve $\pi P = \pi$ and check it
+
+$\pi P = \pi$ is the linear system $(P^\top - I)\pi^\top = 0$. Its rows sum to zero, so one equation is redundant: replace it with $\sum_i\pi_i = 1$.
+
+```{r}
+stationary_solve <- function(P) {
+  k <- nrow(P)
+  A <- t(P) - diag(k)
+  A[k, ] <- 1
+  setNames(solve(A, c(rep(0, k - 1), 1)), rownames(P))
+}
+pi_P <- stationary_solve(P)
+pi_P
+sum(pi_P)
+max(abs(pi_P %*% P - pi_P))     # residual of pi P = pi
+```
+
+**Evidence that "stationary" means what it says.** Start 100,000 independent customers with brands drawn from $\pi$, run each for 10 months, and tabulate the brand shares every month. For contrast, start another 100,000 all at brand A.
+
+```{r}
+step_many <- function(x, P) {               # advance a vector of states by one step
+  cum <- t(apply(P, 1, cumsum)); u <- runif(length(x))
+  rowSums(u > cum[x, , drop = FALSE]) + 1   # index of first cumulative prob >= u
+}
+n_cust <- 1e5
+x_pi <- sample(1:4, n_cust, replace = TRUE, prob = pi_P)
+x_A  <- rep(1L, n_cust)
+share_pi <- share_A <- matrix(NA, 11, 4, dimnames = list(paste0("month", 0:10), brands))
+for (m in 0:10) {
+  share_pi[m + 1, ] <- tabulate(x_pi, 4) / n_cust
+  share_A[m + 1, ]  <- tabulate(x_A, 4) / n_cust
+  x_pi <- step_many(x_pi, P); x_A <- step_many(x_A, P)
+}
+round(share_pi, 4)
+round(share_A, 4)
+```
+
+Started from $\pi$, every month's shares match $\pi$ to within sampling noise (standard error $\sqrt{\pi_i(1-\pi_i)/10^5}\approx 0.0015$). Started from A, the shares move and drift towards $\pi$. Individual customers keep switching in both cases.
+
+# Step 2: Global balance, the "flow" picture
+
+Write $\pi P = \pi$ entry by entry and subtract $\pi_j P_{jj}$ from both sides:
+
+$$\underbrace{\sum_{i\ne j}\pi_i P_{ij}}_{\text{probability flow into } j} \;=\; \underbrace{\sum_{i\ne j}\pi_j P_{ji}}_{\text{flow out of } j}.$$
+
+In R, the flow matrix is $F = \mathrm{diag}(\pi)P$, where $F_{ij}$ is the long-run fraction of steps that go from $i$ to $j$.
+
+```{r}
+Fl <- diag(pi_P) %*% P; dimnames(Fl) <- dimnames(P)
+round(Fl, 5)
+flow_in  <- colSums(Fl) - diag(Fl)
+flow_out <- rowSums(Fl) - diag(Fl)
+round(rbind(flow_in, flow_out, difference = flow_in - flow_out), 12)
+```
+
+Flows balance state by state. Note that $F$ is **not** symmetric here (e.g. $F_{AB}\ne F_{BA}$): flow can circulate. When $F$ *is* symmetric we have the stronger property of detailed balance (Step 7).
+
+# Step 3: Six ways to compute $\pi$
+
+## Method A: linear system
+
+Done above: `stationary_solve`.
+
+## Method B: left eigenvector for eigenvalue 1
+
+$\pi$ is a left eigenvector of $P$, i.e. an eigenvector of $P^\top$.
+
+```{r}
+stationary_eigen <- function(P) {
+  e <- eigen(t(P)); i <- which.min(abs(e$values - 1))
+  v <- Re(e$vectors[, i]); setNames(v / sum(v), rownames(P))
+}
+stationary_eigen(P)
+round(eigen(t(P))$values, 6)
+```
+
+## Method C: null space by SVD
+
+$\pi^\top$ spans the null space of $P^\top - I$. The singular value decomposition finds it and tells us its dimension, which matters in Step 5.
+
+```{r}
+stationary_svd <- function(P, tol = 1e-10) {
+  s <- svd(t(P) - diag(nrow(P)))
+  null <- s$v[, s$d < tol * max(s$d), drop = FALSE]
+  if (ncol(null) != 1) warning("null space has dimension ", ncol(null))
+  v <- null[, 1]; setNames(v / sum(v), rownames(P))
+}
+stationary_svd(P)
+svd(t(P) - diag(4))$d            # exactly one (numerically) zero singular value
+```
+
+## Method D: power iteration
+
+Iterate $\mu \leftarrow \mu P$. This converges to $\pi$ when the chain is irreducible and aperiodic (see the limiting-distributions tutorial); it is the basis of PageRank-style computations on huge sparse matrices.
+
+```{r}
+stationary_power <- function(P, tol = 1e-14, max_iter = 1e5) {
+  mu <- rep(1 / nrow(P), nrow(P))
+  for (it in 1:max_iter) {
+    new <- drop(mu %*% P)
+    if (sum(abs(new - mu)) < tol) break
+    mu <- new
+  }
+  structure(setNames(new, rownames(P)), iterations = it)
+}
+pw <- stationary_power(P)
+pw
+```
+
+## Method E: exact answer from cofactors (matrix-tree formula)
+
+**Claim.** For an irreducible chain, $\pi_i \propto \det\big((I-P)_{[-i,-i]}\big)$, the determinant of $I-P$ with row $i$ and column $i$ deleted.
+
+*Proof.* Let $M = I-P$. Irreducibility gives a unique stationary distribution (Step 5), so $M$ has rank $k-1$. For any square matrix, $\operatorname{adj}(M)\,M = M\,\operatorname{adj}(M) = \det(M)I = 0$, and $\operatorname{adj}(M)$ has rank 1 when $\operatorname{rank}(M)=k-1$. Then $M\operatorname{adj}(M)=0$ forces every column of $\operatorname{adj}(M)$ to be a multiple of $\mathbf 1$ (the right null vector), and $\operatorname{adj}(M)M=0$ forces every row to be a multiple of $\pi$. So $\operatorname{adj}(M) = c\,\mathbf 1\pi$, and the diagonal entries, which are the cofactors $\det(M_{[-i,-i]})$, equal $c\,\pi_i$. $\square$
+
+Because our $P$ has entries in tenths, $10(I-P)$ is an integer matrix, so the cofactors are integers and we get $\pi$ as **exact fractions**.
+
+```{r}
+stationary_cofactor <- function(P) {
+  M <- diag(nrow(P)) - P
+  d <- sapply(seq_len(nrow(P)), function(i) det(M[-i, -i, drop = FALSE]))
+  setNames(d / sum(d), rownames(P))
+}
+stationary_cofactor(P)
+M10 <- round(10 * (diag(4) - P))                     # integer matrix
+cof <- round(sapply(1:4, function(i) det(M10[-i, -i])))
+gcd <- function(a, b) if (b == 0) a else gcd(b, a %% b)
+g <- Reduce(gcd, cof)
+cat("pi = (", paste(cof / g, collapse = ", "), ") /", sum(cof) / g, "\n")
+exact <- (cof / g) / (sum(cof) / g)
+max(abs(exact - pi_P))
+```
+
+So the exact answer is $\pi = (`r cof[1]/g`, `r cof[2]/g`, `r cof[3]/g`, `r cof[4]/g`)/`r sum(cof)/g`$. Cofactors cost $k$ determinants, so this method is for small chains and exact checks, not production.
+
+## Method F: the GTH algorithm (numerically stable)
+
+Grassmann, Taksar and Heyman [GTH] eliminate states one at a time, but compute every pivot as a **sum of off-diagonal probabilities** instead of as $1 - P_{nn}$. The algorithm never subtracts, so it does not suffer cancellation. (Step 10 shows why that matters.)
+
+```{r}
+stationary_gth <- function(P) {
+  k <- nrow(P); A <- unname(P)
+  for (n in k:2) {                                   # eliminate state n
+    s <- sum(A[n, 1:(n - 1)])                        # = 1 - A[n,n], but computed without subtraction
+    A[1:(n - 1), n] <- A[1:(n - 1), n] / s
+    A[1:(n - 1), 1:(n - 1)] <- A[1:(n - 1), 1:(n - 1)] +
+      A[1:(n - 1), n, drop = FALSE] %*% A[n, 1:(n - 1), drop = FALSE]
+  }
+  x <- numeric(k); x[1] <- 1                         # back-substitution
+  for (j in 2:k) x[j] <- sum(x[1:(j - 1)] * A[1:(j - 1), j])
+  setNames(x / sum(x), rownames(P))
+}
+stationary_gth(P)
+```
+
+## Compare all six
+
+```{r}
+cmp <- rbind(A_linear = stationary_solve(P), B_eigen = stationary_eigen(P),
+             C_svd = stationary_svd(P), D_power = pw,
+             E_cofactor = stationary_cofactor(P), F_gth = stationary_gth(P))
+cbind(round(cmp, 8), max_abs_error_vs_exact = apply(cmp, 1, function(r) max(abs(r - exact))))
+attr(pw, "iterations")
+```
+
+All six agree with the exact fractions to around $10^{-15}$ (power iteration stops at its tolerance, here after `r attr(pw, "iterations")` iterations).
+
+## Speed on a larger chain
+
+```{r}
+k <- 500
+Pbig <- matrix(rexp(k * k), k); Pbig <- Pbig / rowSums(Pbig)
+timing <- function(f) { t <- system.time(v <- f(Pbig))["elapsed"]
+  c(seconds = unname(t), residual = max(abs(v %*% Pbig - v))) }
+signif(rbind(linear = timing(stationary_solve), eigen = timing(stationary_eigen),
+             svd = timing(stationary_svd), power = timing(stationary_power),
+             gth = timing(stationary_gth)), 3)
+```
+
+For dense matrices the linear solve is the fastest; eigen and SVD compute far more than we need. Power iteration is quick here only because a random dense chain mixes almost instantly; it slows down when $|\lambda_2|$ is close to 1. Timings depend on your machine and BLAS; residuals should not.
+
+# Step 4: Stationary probability = 1 / mean return time
+
+**Proposition 1.19 of [LPW]**: for an irreducible chain, $\pi(z) = 1/E_z(\tau_z^+)$, where $\tau_z^+$ is the first time $n\ge1$ with $X_n = z$. (Lemma 1.13 of [LPW] guarantees these expectations are finite.) So a brand with 25% share is, on average, re-chosen every 4 months.
+
+We can compute $E_z(\tau_z^+)$ **exactly**, without using $\pi$. Let $h_j = E_j(\tau_z)$ be the expected hitting time of $z$ from $j$. First-step analysis gives $h_z = 0$ and $h_j = 1 + \sum_l P_{jl}h_l$ for $j\neq z$, a linear system. Then $E_z(\tau_z^+) = 1 + \sum_j P_{zj}h_j$.
+
+```{r}
+mean_return_time <- function(P, z) {
+  others <- setdiff(seq_len(nrow(P)), z)
+  h <- numeric(nrow(P))
+  h[others] <- solve(diag(length(others)) - P[others, others, drop = FALSE],
+                     rep(1, length(others)))
+  1 + sum(P[z, ] * h)
+}
+m_exact <- sapply(1:4, function(z) mean_return_time(P, z))
+rbind(mean_return_time = m_exact, one_over_pi = 1 / pi_P)
+max(abs(m_exact - 1 / pi_P))
+```
+
+And by simulation of one long path, which also shows the long-run fraction of time in each state equals $\pi$:
+
+```{r}
+simulate_chain <- function(P, n, start = 1) {
+  cum <- t(apply(P, 1, cumsum)); u <- runif(n); x <- integer(n); x[1] <- start
+  for (t in 2:n) x[t] <- sum(u[t] > cum[x[t - 1], ]) + 1
+  x
+}
+path <- simulate_chain(P, 2e5)
+m_sim <- sapply(1:4, function(z) mean(diff(which(path == z))))
+round(rbind(simulated_return_time = m_sim, exact = m_exact,
+            fraction_of_time = tabulate(path, 4) / length(path), pi = pi_P), 4)
+```
+
+# Step 5: Existence and uniqueness
+
+What [LPW] proves (numbers checked against the 2nd edition):
+
+- **Existence, any finite chain.** Every finite stochastic matrix, reducible or not, has at least one stationary distribution ([LPW] Proposition 1.32).
+- **Irreducible chains.** There is exactly one ([LPW] Corollary 1.17), and it is strictly positive on every state, because $\pi_z = 1/E_z\tau_z^+$ ([LPW] Proposition 1.19) and $E_z\tau_z^+ < \infty$ ([LPW] Lemma 1.13).
+- **Transient ("inessential") states get zero mass** in every stationary distribution ([LPW] Proposition 1.28).
+- **Uniqueness criterion.** $P$ has a unique stationary distribution **if and only if** it has a unique essential (closed) communicating class ([LPW] Proposition 1.29). Irreducibility is sufficient, not necessary.
+
+Here are tools to find communicating classes and test which are closed.
+
+```{r}
+reach <- function(P) {                          # R[i,j] = TRUE if j reachable from i (in >= 0 steps)
+  k <- nrow(P); A <- (P > 0) * 1; R <- diag(k)
+  for (s in seq_len(k)) R <- ((R + R %*% A) > 0) * 1
+  R > 0
+}
+comm_classes <- function(P) {
+  R <- reach(P); C <- R & t(R)
+  cls <- unique(lapply(seq_len(nrow(P)), function(i) which(C[i, ])))
+  closed <- sapply(cls, function(cl) all(!R[cl, -cl, drop = FALSE]))
+  list(classes = cls, closed = closed)
+}
+str(comm_classes(P))
+```
+
+The brand chain is one closed class, so its $\pi$ is unique. Now a 6-state chain with two closed classes $\{1,2\}$, $\{3,4\}$ and two transient states $5, 6$:
+
+```{r}
+Pr <- matrix(c(0.5, 0.5, 0,   0,   0,   0,
+               0.2, 0.8, 0,   0,   0,   0,
+               0,   0,   0.9, 0.1, 0,   0,
+               0,   0,   0.4, 0.6, 0,   0,
+               0.1, 0,   0.1, 0,   0.4, 0.4,
+               0,   0.2, 0,   0.2, 0.3, 0.3), 6, byrow = TRUE)
+is_stochastic(Pr)
+cc <- comm_classes(Pr); cc
+s <- svd(t(Pr) - diag(6)); round(s$d, 10)    # two zero singular values => 2-dim space of solutions
+```
+
+The null space of $P^\top - I$ has dimension 2, one per closed class. A natural basis: the stationary distribution of each closed class on its own, padded with zeros.
+
+```{r}
+pad <- function(v, idx, k) { out <- numeric(k); out[idx] <- v; out }
+pi1 <- pad(stationary_solve(Pr[1:2, 1:2]), 1:2, 6)
+pi2 <- pad(stationary_solve(Pr[3:4, 3:4]), 3:4, 6)
+round(rbind(pi1, pi2), 6)
+c(residual_pi1 = max(abs(pi1 %*% Pr - pi1)), residual_pi2 = max(abs(pi2 %*% Pr - pi2)))
+```
+
+**Every mixture is also stationary**, since $(a\pi^{(1)} + (1-a)\pi^{(2)})P = a\pi^{(1)} + (1-a)\pi^{(2)}$ by linearity. Check a grid of mixtures, and check that states 5 and 6 always get zero mass:
+
+```{r}
+a <- seq(0, 1, by = 0.25)
+mix_res <- sapply(a, function(w) { v <- w * pi1 + (1 - w) * pi2; max(abs(v %*% Pr - v)) })
+rbind(a = a, residual = mix_res)
+```
+
+Calling `stationary_solve(Pr)` here would silently return *one* of infinitely many answers (or fail), which is why checking the class structure first is worth the effort. `stationary_svd` warns:
+
+```{r}
+v <- stationary_svd(Pr)
+```
+
+# Step 6: Stationary is not the same as limiting
+
+A stationary distribution can exist and be unique while $P^n$ never converges. The simplest case is a periodic chain:
+
+```{r}
+mat_pow <- function(P, n) { r <- diag(nrow(P)); while (n > 0) {
+  if (n %% 2) r <- r %*% P; P <- P %*% P; n <- n %/% 2 }; r }
+Pflip <- matrix(c(0, 1, 1, 0), 2)
+stationary_solve(Pflip)
+mat_pow(Pflip, 100); mat_pow(Pflip, 101)
+```
+
+$\pi = (1/2, 1/2)$ is stationary and unique, yet $P^n$ alternates forever. Two things survive: the long-run *fraction of time* in each state still equals $\pi$ (Step 4's interpretation does not need aperiodicity), and the lazy chain $\tfrac12(I+P)$ has the same $\pi$ and does converge ([LPW] Section 1.3). The companion tutorial covers convergence in detail.
+
+```{r}
+Plazy <- 0.5 * (diag(2) + Pflip)
+stationary_solve(Plazy); mat_pow(Plazy, 60)
+```
+
+# Step 7: Detailed balance and reversibility
+
+$\pi$ satisfies **detailed balance** if $\pi_i P_{ij} = \pi_j P_{ji}$ for all $i, j$, i.e. the flow matrix $F$ of Step 2 is symmetric. Any distribution satisfying detailed balance is stationary ([LPW] Proposition 1.20): summing over $i$ gives $\sum_i \pi_i P_{ij} = \pi_j\sum_i P_{ji} = \pi_j$. Detailed balance is **sufficient but not necessary**.
+
+```{r}
+is_reversible <- function(P, pi, tol = 1e-12) {
+  Fl <- diag(pi) %*% P; max(abs(Fl - t(Fl))) < tol
+}
+is_reversible(P, pi_P)               # brand chain: stationary but NOT reversible
+max(abs(Fl - t(Fl)))
+```
+
+Why care? Detailed balance is $k(k-1)/2$ *local* equations, often solvable by hand, while global balance couples all states.
+
+## Example 1: random walk on a graph
+
+From each vertex, move to a uniformly random neighbour. [LPW] Example 1.12: $\pi(v) = \deg(v)/2|E|$.
+
+```{r}
+edges <- rbind(c(1,2), c(1,3), c(2,3), c(3,4), c(4,5), c(4,6), c(5,6), c(6,7))
+nv <- 7; Adj <- matrix(0, nv, nv)
+Adj[edges] <- 1; Adj[edges[, 2:1]] <- 1
+deg <- rowSums(Adj)
+Pg <- Adj / deg
+pi_formula <- deg / (2 * nrow(edges))
+round(rbind(degree = deg, formula = pi_formula, computed = stationary_solve(Pg)), 6)
+max(abs(pi_formula - stationary_solve(Pg)))
+is_reversible(Pg, pi_formula)
+```
+
+## Example 2: birth-and-death chains
+
+On $\{0,\dots,n\}$, move up with probability $p_i$, down with $q_i$, otherwise stay. Every birth-and-death chain is reversible ([LPW] Proposition 2.8), and solving detailed balance $\pi_i p_i = \pi_{i+1}q_{i+1}$ gives the product formula ([LPW] Section 2.5)
+
+$$\pi_i \propto \prod_{m=1}^{i}\frac{p_{m-1}}{q_m}.$$
+
+```{r}
+birth_death <- function(p, q) {               # p[i], q[i] for states 0..n (vectors of length n+1)
+  n1 <- length(p); B <- matrix(0, n1, n1)
+  for (i in 1:n1) { if (i < n1) B[i, i + 1] <- p[i]; if (i > 1) B[i, i - 1] <- q[i]
+                    B[i, i] <- 1 - sum(B[i, ]) }
+  B
+}
+bd_formula <- function(p, q) { n1 <- length(p)
+  w <- cumprod(c(1, p[-n1] / q[-1])); w / sum(w) }
+# an M/M/1-style queue capped at 8: arrivals 0.3, service 0.5 (when busy)
+pq <- c(rep(0.3, 8), 0); qq <- c(0, rep(0.5, 8))
+Bq <- birth_death(pq, qq)
+round(rbind(formula = bd_formula(pq, qq), computed = stationary_solve(Bq)), 6)
+max(abs(bd_formula(pq, qq) - stationary_solve(Bq)))
+```
+
+## Example 3: doubly stochastic chains have uniform $\pi$
+
+If columns also sum to 1 then $\mathbf 1^\top P = \mathbf 1^\top$, so the uniform vector is stationary. Such chains need not be reversible: here is a walk on a 5-cycle that steps clockwise with probability 0.7 and anticlockwise with 0.3.
+
+```{r}
+k5 <- 5; Pc <- matrix(0, k5, k5)
+for (i in 1:k5) { Pc[i, i %% k5 + 1] <- 0.7; Pc[i, (i - 2) %% k5 + 1] <- 0.3 }
+colSums(Pc)
+stationary_solve(Pc)
+is_reversible(Pc, rep(1 / k5, k5))
+```
+
+The uniform distribution is stationary, but in stationarity the walk circulates clockwise: $F_{12} = 0.14 \ne F_{21} = 0.06$. Detailed balance fails while global balance holds.
+
+## Kolmogorov's cycle test (no $\pi$ needed)
+
+Kolmogorov's criterion says an irreducible chain is reversible iff, for every cycle of states, the product of transition probabilities is the same in both directions. This one is stated without proof here (it is not in [LPW]; see F. P. Kelly, *Reversibility and Stochastic Networks*, Wiley, 1979, Chapter 1). The direction we use below is easy: if detailed balance holds, multiply $\pi_i P_{ij} = \pi_j P_{ji}$ around the cycle and the $\pi$'s cancel. So a cycle where the two products differ proves the chain is **not** reversible. For 3-cycles:
+
+```{r}
+max_cycle_violation <- function(P) {
+  k <- nrow(P); worst <- 0
+  for (i in 1:k) for (j in 1:k) for (l in 1:k) {
+    worst <- max(worst, abs(P[i,j] * P[j,l] * P[l,i] - P[i,l] * P[l,j] * P[j,i]))
+  }
+  worst
+}
+c(brand_chain = max_cycle_violation(P), graph_walk = max_cycle_violation(Pg),
+  queue = max_cycle_violation(Bq))
+```
+
+The brand chain fails the test (consistent with `is_reversible` above); the graph walk and birth-death chain pass. (Checking 3-cycles is enough to *disprove* reversibility; to prove it in general you need all cycles.)
+
+# Step 8: Building a chain with a stationary distribution you choose (Metropolis)
+
+MCMC turns the question around: given a target $\pi$, construct $P$ with $\pi P = \pi$. The Metropolis chain ([LPW] Section 3.2) starts from a symmetric proposal $\Psi$ and accepts a move $x\to y$ with probability $\min\{1, \pi(y)/\pi(x)\}$. It satisfies detailed balance by construction: $\pi(x)\Psi(x,y)\min\{1,\pi(y)/\pi(x)\} = \Psi(x,y)\min\{\pi(x),\pi(y)\}$, which is symmetric in $x,y$.
+
+Target: a bimodal distribution on $\{1,\dots,30\}$. Note that Metropolis only needs $\pi$ **up to a constant**, which is why it is used in Bayesian statistics.
+
+```{r}
+K <- 30; xs <- 1:K
+w <- exp(-(xs - 8)^2 / 8) + 0.6 * exp(-(xs - 22)^2 / 12)     # unnormalised target
+target <- w / sum(w)
+Pm <- matrix(0, K, K)
+for (x in xs) {
+  for (y in c(x - 1, x + 1)) if (y >= 1 && y <= K)
+    Pm[x, y] <- 0.5 * min(1, w[y] / w[x])                    # propose +-1, each w.p. 1/2
+  Pm[x, x] <- 1 - sum(Pm[x, ])                               # rejected proposals stay put
+}
+is_stochastic(Pm)
+max(abs(target %*% Pm - target))       # pi P = pi to machine precision
+is_reversible(Pm, target)
+```
+
+Simulate it and compare the histogram with the target:
+
+```{r metropolis}
+pathm <- simulate_chain(Pm, 3e5, start = 1)
+emp <- tabulate(pathm, K) / length(pathm)
+tv <- 0.5 * sum(abs(emp - target)); tv
+barplot(rbind(target, emp), beside = TRUE, names.arg = xs, col = c("grey40", "skyblue"),
+        border = NA, legend.text = c("target pi", "Metropolis, 300k steps"),
+        args.legend = list(bty = "n"), main = "Metropolis chain hits its target")
+```
+
+The total variation distance between the empirical distribution and the target is `r round(tv, 4)`, which is Monte Carlo error; it shrinks as the run gets longer (Exercise 4).
+
+# Step 9: Infinite state spaces, where $\pi$ may not exist
+
+On a finite space a stationary distribution always exists (Step 5). On an infinite space it may not. Take the walk on $\{0,1,2,\dots\}$ that steps up with probability $p$, down with $q = 1-p$, and stays at 0 instead of going below it.
+
+*Claim.* An invariant measure satisfies $\pi_k \propto r^k$ with $r = p/q$, and is unique up to scaling. *Proof.* Global balance at state 0 reads $\pi_0 = q\pi_0 + q\pi_1$, so $\pi_1 = r\pi_0$. Global balance at $k\ge1$, $\pi_k = p\pi_{k-1} + q\pi_{k+1}$, then gives $\pi_{k+1} = r\pi_k$ by induction. $\square$
+
+So a stationary *distribution* exists iff $\sum_k r^k < \infty$, i.e. iff $p < 1/2$, and then $\pi_k = (1-r)r^k$ (geometric). For $p \ge 1/2$ there is none.
+
+Numerically we can only handle finite truncations $\{0,\dots,N-1\}$ (reflect at the top). Watch what happens to $\pi_0$ as $N$ grows:
+
+```{r}
+walk_trunc <- function(p, N) {
+  Pt <- matrix(0, N, N)
+  for (i in 1:N) { Pt[i, min(i + 1, N)] <- Pt[i, min(i + 1, N)] + p
+                   Pt[i, max(i - 1, 1)] <- Pt[i, max(i - 1, 1)] + (1 - p) }
+  Pt
+}
+Ns <- c(10, 50, 200, 800)
+tab <- sapply(c(0.4, 0.5, 0.6), function(p)
+  sapply(Ns, function(N) stationary_gth(walk_trunc(p, N))[1]))
+dimnames(tab) <- list(paste0("N=", Ns), paste0("p=", c(0.4, 0.5, 0.6)))
+signif(tab, 6)
+c(geometric_limit_pi0_for_p0.4 = 1 - 0.4 / 0.6)
+```
+
+For $p=0.4$, $\pi_0$ settles at $1 - r = 1/3$ as $N$ grows: the truncation is a good approximation of a genuine stationary distribution. For $p = 0.5$, $\pi_0 = 1/N \to 0$; for $p=0.6$ it collapses to 0 exponentially fast. Mass escapes to infinity and no stationary distribution survives the limit. **Lesson: a stationary vector of a truncated chain is only meaningful if it is stable under enlarging the truncation.**
+
+# Step 10: Numerical accuracy, and why GTH exists
+
+For well-behaved chains every method in Step 3 gives the same answer. Trouble comes when $\pi$ spans many orders of magnitude, as in queues with rare overflow or reliability models with rare failures. Build a birth-death chain whose up-probabilities are $10^{-3}$ and down-probabilities are $0.9$: then $\pi_{i+1}/\pi_i = 1/900$, so $\pi$ ranges from about 1 down to about $10^{-86}$. The product formula (Step 7) is subtraction-free, so it gives an essentially exact reference.
+
+```{r}
+k <- 30
+p_up <- c(rep(1e-3, k - 1), 0); q_dn <- c(0, rep(0.9, k - 1))
+Bs <- birth_death(p_up, q_dn)
+ref <- bd_formula(p_up, q_dn)
+range(ref)
+rel_err <- function(v) max(abs(v - ref) / ref)
+signif(c(linear = rel_err(stationary_solve(Bs)), eigen = rel_err(stationary_eigen(Bs)),
+         gth = rel_err(stationary_gth(Bs))), 3)
+```
+
+The worst *relative* error over states is astronomically large for the linear solve and the eigenvector, while GTH is accurate to machine precision in every component. Look at a few states:
+
+```{r}
+v_lin <- stationary_solve(Bs); v_eig <- stationary_eigen(Bs); v_gth <- stationary_gth(Bs)
+show <- c(1, 2, 4, 10, 20, 30)
+signif(cbind(state = show - 1, exact = ref[show], linear = v_lin[show],
+             eigen = v_eig[show], gth = v_gth[show]), 3)
+c(negative_entries_linear = sum(v_lin < 0), negative_entries_eigen = sum(v_eig < 0),
+  negative_entries_gth = sum(v_gth < 0))
+```
+
+The linear solve is right down to about $10^{-9}$ and then gets stuck at a floor near $10^{-18}$ (rounding noise of order machine epsilon times the largest entry). The eigenvector is noisier still and even returns negative "probabilities". GTH tracks the exact value all the way to $10^{-86}$. On a log scale:
+
+```{r gthplot}
+plot(0:(k - 1), ref, log = "y", pch = 19, ylim = c(1e-90, 1), xlab = "state",
+     ylab = "pi (log scale)", main = "Small stationary probabilities: who gets them right?")
+points(0:(k - 1), v_lin, col = "red", pch = 4, cex = 1.2)
+points(0:(k - 1), ifelse(v_eig > 0, v_eig, NA), col = "orange", pch = 2)
+points(0:(k - 1), v_gth, col = "blue", pch = 1, cex = 1.6)
+legend("bottomleft", c("exact (product formula)", "linear solve", "eigenvector (negatives omitted)", "GTH"),
+       pch = c(19, 4, 2, 1), col = c("black", "red", "orange", "blue"), bty = "n")
+max(abs(v_lin - ref)); max(abs(v_eig - ref))     # absolute errors
+```
+
+The *absolute* errors are tiny (about $10^{-18}$ for the linear solve, $10^{-16}$ for the eigenvector), so if you only care about large probabilities it is fine. If you need the tail (overflow probability, failure rate), use GTH.
+
+# Step 11: A one-call report
+
+```{r}
+stationary_report <- function(P) {
+  stopifnot(is_stochastic(P))
+  cc <- comm_classes(P)
+  out <- list(n_states = nrow(P), n_classes = length(cc$classes),
+              n_closed_classes = sum(cc$closed))
+  if (out$n_closed_classes == 1) {
+    pi <- stationary_gth_safe(P, cc)
+    out$stationary <- round(pi, 6)
+    out$residual   <- max(abs(pi %*% P - pi))
+    out$reversible <- is_reversible(P, pi, tol = 1e-10)
+    out$verdict <- "Unique stationary distribution"
+  } else {
+    out$verdict <- paste0("Not unique: one extreme stationary distribution per closed class (",
+                          out$n_closed_classes, "); every mixture is stationary")
+  }
+  out
+}
+# GTH assumes irreducibility; with one closed class plus transient states,
+# solve on the closed class and pad with zeros (transient states get 0, [LPW] Prop. 1.28)
+stationary_gth_safe <- function(P, cc) {
+  cl <- cc$classes[[which(cc$closed)]]
+  v <- numeric(nrow(P)); v[cl] <- stationary_gth(P[cl, cl, drop = FALSE])
+  setNames(v, rownames(P))
+}
+str(stationary_report(P))
+str(stationary_report(Pg))
+stationary_report(Pr)$verdict
+```
+
+# Summary
+
+| Question | Answer | R |
+|---|---|---|
+| Definition | $\pi P = \pi$, $\pi\ge0$, $\sum\pi=1$; $X_0\sim\pi \Rightarrow X_n\sim\pi$ | `pi %*% P - pi` |
+| Does one exist? | Always for finite chains ([LPW] Prop. 1.32); maybe not on infinite spaces | Step 9 |
+| Is it unique? | Iff exactly one closed class ([LPW] Prop. 1.29) | `comm_classes(P)` |
+| Small dense chain | Linear solve | `stationary_solve` |
+| Exact fractions | Cofactor formula | `stationary_cofactor` |
+| Probabilities spanning many magnitudes | GTH | `stationary_gth` |
+| Huge sparse, well-mixing chain | Power iteration | `stationary_power` |
+| Meaning of $\pi_i$ | Long-run time fraction $= 1/E_i\tau_i^+$ ([LPW] Prop. 1.19) | `mean_return_time` |
+| Shortcut | Detailed balance $\Rightarrow$ stationary ([LPW] Prop. 1.20) | `is_reversible` |
+| Want a given $\pi$ | Metropolis ([LPW] Sec. 3.2) | Step 8 |
+
+# Exercises
+
+1. Change the brand chain so that brand D never loses customers to A (set `P["D","A"] <- 0` and give that 0.1 to D). Predict whether D's share rises, then confirm with `stationary_cofactor` and get the exact fractions.
+2. Add an edge `c(2,7)` to the graph in Step 7. Which vertices' stationary probabilities change, and by exactly how much?
+3. In Step 9, find $N$ such that the truncated $\pi_0$ for $p = 0.45$ is within $10^{-6}$ of the infinite-chain value $1 - 0.45/0.55$.
+4. Rerun the Metropolis simulation with $10^4$, $10^5$ and $10^6$ steps and record the TV distance. Does it fall roughly like $1/\sqrt{n}$?
+5. In Step 10, change `1e-3` to `1e-1`. At what ratio do the linear solve's relative errors become acceptable?
+
+```{r}
+sessionInfo()$R.version$version.string
+```
