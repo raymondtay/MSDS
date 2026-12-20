@@ -1,0 +1,425 @@
+---
+title: "Limiting Distributions of Markov Chains: a step-by-step tutorial in R"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    df_print: kable
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, comment = "##", fig.width = 7, fig.height = 4)
+options(digits = 6)
+set.seed(2026)
+```
+
+Every number in this document was produced by running the code shown. Nothing uses extra packages: base R only, so you can paste any chunk into a fresh R session.
+
+**References used for the theorems** (cited by number in the text):
+
+- [N] J. R. Norris, *Markov Chains*, Cambridge University Press, 1997.
+- [LPW] D. A. Levin, Y. Peres, E. L. Wilmer, *Markov Chains and Mixing Times*, 2nd ed., AMS, 2017 (free PDF from the authors).
+- [GS] C. M. Grinstead, J. L. Snell, *Introduction to Probability*, AMS, 1997, Chapter 11 (free PDF).
+
+# The idea in one paragraph
+
+A discrete-time Markov chain on states $1,\dots,k$ has a transition matrix $P$ with $P_{ij} = \Pr(X_{n+1}=j \mid X_n=i)$. If the chain starts with distribution $\mu_0$ (a row vector), after $n$ steps its distribution is $\mu_n = \mu_0 P^n$. A **limiting distribution** is a vector $\pi$ with
+
+$$\lim_{n\to\infty} \mu_0 P^n = \pi \quad\text{for every starting } \mu_0,$$
+
+equivalently every row of $P^n$ converges to $\pi$. A **stationary (invariant) distribution** is any probability vector with $\pi P = \pi$. The two are not the same thing, and the main job of this tutorial is to show, with numbers, when they coincide and when they do not.
+
+# Step 1: Build and check a transition matrix
+
+We use a three-state weather chain: Sunny, Cloudy, Rainy.
+
+```{r}
+states <- c("Sunny", "Cloudy", "Rainy")
+P <- matrix(c(0.6, 0.3, 0.1,
+              0.3, 0.4, 0.3,
+              0.2, 0.3, 0.5),
+            nrow = 3, byrow = TRUE, dimnames = list(states, states))
+P
+```
+
+A valid transition matrix has non-negative entries and rows that sum to 1. Write a checker once and reuse it.
+
+```{r}
+is_stochastic <- function(P, tol = 1e-12) {
+  all(P >= 0) && all(abs(rowSums(P) - 1) < tol) && nrow(P) == ncol(P)
+}
+is_stochastic(P)
+```
+
+# Step 2: Watch $P^n$ converge (matrix powers)
+
+Base R has no matrix power operator, so write one using repeated squaring (needs only about $\log_2 n$ multiplications).
+
+```{r}
+mat_pow <- function(P, n) {
+  result <- diag(nrow(P)); dimnames(result) <- dimnames(P)
+  base <- P
+  while (n > 0) {
+    if (n %% 2 == 1) result <- result %*% base
+    base <- base %*% base
+    n <- n %/% 2
+  }
+  result
+}
+for (n in c(1, 2, 5, 10, 20, 50)) {
+  cat("\nP^", n, "\n", sep = ""); print(round(mat_pow(P, n), 6))
+}
+```
+
+By $n = 20$ all three rows agree to 6 decimals. Where the chain started no longer matters: that is exactly what a limiting distribution means.
+
+The distribution after $n$ steps from a specific start is a row of $P^n$, or equivalently $\mu_0 P^n$:
+
+```{r}
+mu0 <- c(1, 0, 0)          # start Sunny for sure
+mu0 %*% mat_pow(P, 50)
+```
+
+# Step 3: Compute the stationary distribution three ways
+
+If a limit $\pi$ exists then $\pi = \lim \mu_0 P^{n+1} = (\lim \mu_0 P^n) P = \pi P$, so the limit must be stationary. We solve $\pi P = \pi$ with $\sum_i \pi_i = 1$.
+
+## Method A: linear system
+
+$\pi P = \pi$ is $(P^\top - I)\pi^\top = 0$. One of those equations is redundant, so replace it with $\sum \pi_i = 1$.
+
+```{r}
+stationary_solve <- function(P) {
+  k <- nrow(P)
+  A <- t(P) - diag(k)
+  A[k, ] <- 1                       # replace last equation with sum-to-one
+  b <- c(rep(0, k - 1), 1)
+  setNames(solve(A, b), rownames(P))
+}
+pi_lin <- stationary_solve(P)
+pi_lin
+```
+
+## Method B: left eigenvector for eigenvalue 1
+
+$\pi P = \pi$ says $\pi$ is a left eigenvector of $P$ (a right eigenvector of $P^\top$) with eigenvalue 1.
+
+```{r}
+stationary_eigen <- function(P) {
+  e <- eigen(t(P))
+  i <- which.min(abs(e$values - 1))
+  v <- Re(e$vectors[, i])
+  setNames(v / sum(v), rownames(P))
+}
+pi_eig <- stationary_eigen(P)
+pi_eig
+eigen(t(P))$values
+```
+
+## Method C: Monte Carlo simulation
+
+Simulate one long path and count the fraction of time spent in each state.
+
+```{r}
+simulate_chain <- function(P, n_steps, start = 1) {
+  k <- nrow(P); x <- integer(n_steps); x[1] <- start
+  cum <- t(apply(P, 1, cumsum))     # cumulative rows for fast sampling
+  u <- runif(n_steps)
+  for (t in 2:n_steps) x[t] <- findInterval(u[t], cum[x[t - 1], ]) + 1
+  x
+}
+path <- simulate_chain(P, 200000, start = 3)
+pi_sim <- setNames(tabulate(path, nbins = 3) / length(path), states)
+pi_sim
+```
+
+## Compare all four answers
+
+```{r}
+cmp <- rbind(linear_system = pi_lin,
+             eigenvector   = pi_eig,
+             P_to_the_100  = mat_pow(P, 100)[1, ],
+             simulation    = pi_sim)
+round(cmp, 5)
+max(abs(pi_lin - pi_eig))                 # exact methods agree to machine precision
+max(abs(pi_lin %*% P - pi_lin))           # check pi P = pi
+```
+
+The three exact methods agree to about $10^{-15}$. Simulation agrees to about 2 to 3 decimals, which is the expected Monte Carlo error with 200,000 correlated steps.
+
+The exact answer here is rational: $\pi = (7/18,\ 6/18,\ 5/18)$. You can confirm by substituting into $\pi P = \pi$ by hand, or:
+
+```{r}
+exact_pi <- c(7, 6, 5) / 18
+max(abs(exact_pi - pi_lin))
+max(abs(exact_pi %*% P - exact_pi))
+```
+
+# Step 4: The theorem that guarantees convergence
+
+**Convergence theorem.** Let $P$ be irreducible and aperiodic with a stationary distribution $\pi$. Then for every starting distribution, $\Pr(X_n = j) \to \pi_j$ as $n\to\infty$. ([N] Theorem 1.8.3; for finite chains, [LPW] Theorem 4.9, which also gives a geometric rate.)
+
+For a finite irreducible chain, a stationary distribution always exists and is unique ([LPW] Proposition 1.14 and Corollary 1.17), so for finite chains the checklist is just:
+
+1. **Irreducible**: every state can reach every other state.
+2. **Aperiodic**: the gcd of possible return times to a state is 1.
+
+A handy equivalent for finite chains: $P$ is irreducible and aperiodic exactly when some power $P^r$ has all entries strictly positive (a "regular" matrix; [LPW] Proposition 1.7, [GS] Section 11.3).
+
+## Checking irreducibility in R
+
+State $j$ is reachable from $i$ if $(I + P)^{k-1}$ has a positive $(i,j)$ entry. We only care about the zero pattern, so use the 0/1 adjacency matrix to avoid underflow.
+
+```{r}
+is_irreducible <- function(P) {
+  k <- nrow(P)
+  A <- (P > 0) * 1
+  R <- diag(k)
+  for (i in seq_len(k - 1)) R <- ((R + R %*% A) > 0) * 1
+  all(R > 0)
+}
+is_irreducible(P)
+```
+
+## Checking the period in R
+
+The period of state $i$ is $\gcd\{n \ge 1 : (P^n)_{ii} > 0\}$. For a $k$-state chain, return times up to $2k^2$ are enough to pin it down in practice for small examples.
+
+```{r}
+gcd <- function(a, b) if (b == 0) a else gcd(b, a %% b)
+period <- function(P, i, max_n = 2 * nrow(P)^2) {
+  A <- (P > 0) * 1; M <- diag(nrow(P)); g <- 0
+  for (n in 1:max_n) {
+    M <- ((M %*% A) > 0) * 1
+    if (M[i, i] > 0) g <- gcd(g, n)
+  }
+  g
+}
+sapply(1:3, function(i) period(P, i))
+```
+
+## Checking regularity directly
+
+```{r}
+is_regular <- function(P, max_r = (nrow(P) - 1)^2 + 1) {
+  # Wielandt's bound: if P is primitive, P^r > 0 for r = (k-1)^2 + 1
+  A <- (P > 0) * 1
+  all(mat_pow(A, max_r) > 0)
+}
+is_regular(P)
+```
+
+All three checks pass, so the theorem applies and the limit equals the stationary distribution we computed.
+
+# Step 5: How fast is the convergence?
+
+Measure the distance from $\pi$ with total variation distance, $d_{TV}(\mu,\pi) = \tfrac12\sum_i |\mu_i - \pi_i|$, using the worst starting state.
+
+```{r}
+tv_worst <- function(P, pi, n) {
+  Pn <- mat_pow(P, n)
+  max(apply(Pn, 1, function(row) 0.5 * sum(abs(row - pi))))
+}
+ns <- 0:30
+d  <- sapply(ns, function(n) tv_worst(P, pi_lin, n))
+lambda <- eigen(P)$values
+lambda2 <- max(Mod(lambda[-1]))           # second-largest eigenvalue modulus (SLEM)
+lambda2
+```
+
+For a diagonalisable chain, $P^n = \mathbf{1}\pi + \sum_{m\ge2}\lambda_m^n v_m w_m^\top$, so the error shrinks like $|\lambda_2|^n$.
+
+```{r tvplot}
+plot(ns, d, log = "y", pch = 19, xlab = "n (steps)",
+     ylab = "worst-case TV distance (log scale)",
+     main = "Distance to stationarity vs. |lambda_2|^n")
+lines(ns, d[2] / lambda2 * lambda2^ns, col = "red", lwd = 2)
+legend("topright", c("TV distance", "slope = |lambda_2|^n"),
+       pch = c(19, NA), lty = c(NA, 1), col = c("black", "red"), bty = "n")
+```
+
+Check the slope numerically: successive ratios should approach $|\lambda_2|$.
+
+```{r}
+ratios <- d[-1] / d[-length(d)]
+round(ratios[10:15], 6)
+```
+
+The ratio is $0.4 = |\lambda_2|$, matching the eigenvalues $1, 0.4, 0.1$ found in Step 3. (Past $n \approx 25$ the distances are near $10^{-12}$ and floating-point noise starts to show in the ratios.)
+
+The **mixing time** $t_{mix}(\varepsilon)$ is the first $n$ with worst-case TV distance below $\varepsilon$ ([LPW] Section 4.5):
+
+```{r}
+which(d < 0.01)[1] - 1        # t_mix(0.01), subtract 1 because ns starts at 0
+which(d < 0.25)[1] - 1        # t_mix(1/4), the conventional definition
+```
+
+# Step 6: Mean return times, $\pi_i = 1/m_i$
+
+For an irreducible positive-recurrent chain, $\pi_i = 1/m_i$ where $m_i$ is the expected time to return to $i$ starting from $i$ ([N] Theorem 1.7.7). We check it by simulation.
+
+```{r}
+return_times <- function(path, i) diff(which(path == i))
+m_sim   <- sapply(1:3, function(i) mean(return_times(path, i)))
+m_exact <- 1 / pi_lin
+round(rbind(simulated = m_sim, exact_1_over_pi = m_exact), 4)
+```
+
+# Step 7: Ergodic theorem (time averages)
+
+Even without aperiodicity, the long-run fraction of time in state $i$ converges almost surely to $\pi_i$ for an irreducible positive-recurrent chain, and more generally $\frac1n\sum_{t<n} f(X_t) \to \sum_i \pi_i f(i)$ ([N] Theorem 1.10.2).
+
+Suppose sunny days earn 10, cloudy 4, rainy 0.
+
+```{r ergodic}
+f <- c(10, 4, 0)
+running_avg <- cumsum(f[path]) / seq_along(path)
+exact <- sum(pi_lin * f)
+exact
+running_avg[c(100, 1000, 10000, 100000, 200000)]
+plot(running_avg[1:20000], type = "l", log = "x", ylim = c(3, 8),
+     xlab = "n (log scale)", ylab = "running average of f(X_t)",
+     main = "Ergodic theorem: time average -> sum(pi * f)")
+abline(h = exact, col = "red", lwd = 2)
+```
+
+# Step 8: When there is NO limiting distribution (periodic chain)
+
+A chain that deterministically flips between two states has period 2.
+
+```{r}
+Pflip <- matrix(c(0, 1,
+                  1, 0), 2, byrow = TRUE, dimnames = list(c("A","B"), c("A","B")))
+is_irreducible(Pflip); period(Pflip, 1)
+stationary_solve(Pflip)        # a stationary distribution exists ...
+mat_pow(Pflip, 100); mat_pow(Pflip, 101)   # ... but P^n never settles
+eigen(Pflip)$values            # second eigenvalue has modulus 1: no geometric decay
+```
+
+$P^n$ alternates forever, so $\lim P^n$ does not exist, even though $\pi = (1/2, 1/2)$ is stationary. What *does* converge is the Cesàro average $\frac1n\sum_{t=0}^{n-1}P^t$:
+
+```{r}
+cesaro <- function(P, n) Reduce(`+`, lapply(0:(n - 1), function(t) mat_pow(P, t))) / n
+cesaro(Pflip, 1001)
+```
+
+A less trivial periodic example: a random walk on a 4-cycle (period 2).
+
+```{r}
+Pcyc <- matrix(0, 4, 4)
+for (i in 1:4) { Pcyc[i, i %% 4 + 1] <- 0.5; Pcyc[i, (i - 2) %% 4 + 1] <- 0.5 }
+Pcyc
+period(Pcyc, 1)
+mat_pow(Pcyc, 50)[1, ]; mat_pow(Pcyc, 51)[1, ]
+```
+
+**Fix: make it lazy.** Replace $P$ with $\tfrac12(I + P)$. Same stationary distribution, but now aperiodic ([LPW] Section 1.3.2).
+
+```{r}
+Plazy <- 0.5 * (diag(4) + Pcyc)
+period(Plazy, 1)
+round(mat_pow(Plazy, 50), 6)
+```
+
+# Step 9: Reducible chains, where the limit depends on the start
+
+Two closed classes $\{1,2\}$ and $\{4,5\}$ plus a transient state 3.
+
+```{r}
+Pred <- matrix(c(0.5, 0.5, 0.0, 0.0, 0.0,
+                 0.3, 0.7, 0.0, 0.0, 0.0,
+                 0.2, 0.1, 0.4, 0.2, 0.1,
+                 0.0, 0.0, 0.0, 0.6, 0.4,
+                 0.0, 0.0, 0.0, 0.1, 0.9), 5, byrow = TRUE)
+is_stochastic(Pred); is_irreducible(Pred)
+round(mat_pow(Pred, 200), 6)
+```
+
+$P^n$ converges, but the rows differ: rows 1 and 2 converge to the stationary distribution of class $\{1,2\}$, rows 4 and 5 to that of $\{4,5\}$, and row 3 to a mixture. There is a limiting *matrix* but no single limiting *distribution*. Stationary distributions are no longer unique: the eigenvalue 1 now has multiplicity 2.
+
+```{r}
+round(eigen(t(Pred))$values, 6)
+```
+
+The weights in row 3 are absorption probabilities. With the states ordered so that the transient states come first, $Q$ is transient-to-transient and $R$ is transient-to-recurrent. The fundamental matrix is $N = (I - Q)^{-1}$ and absorption probabilities are $B = NR$ ([GS] Section 11.2).
+
+```{r}
+Q <- Pred[3, 3, drop = FALSE]
+R <- Pred[3, c(1, 2, 4, 5), drop = FALSE]
+N <- solve(diag(1) - Q)
+B <- N %*% R
+c(into_class_12 = sum(B[1, 1:2]), into_class_45 = sum(B[1, 3:4]))
+# compare with the limit: class weight times that class's stationary distribution
+pi12 <- stationary_solve(Pred[1:2, 1:2]); pi45 <- stationary_solve(Pred[4:5, 4:5])
+predicted_row3 <- c(sum(B[1, 1:2]) * pi12, 0, sum(B[1, 3:4]) * pi45)
+round(rbind(predicted = predicted_row3, P_200_row3 = mat_pow(Pred, 200)[3, ]), 6)
+```
+
+# Step 10: Absorbing chains (gambler's ruin)
+
+A gambler starts with $i$ dollars, bets 1 each round, wins with probability $p = 0.4$, and stops at 0 or 4.
+
+```{r}
+p <- 0.4; S <- 0:4
+Pgr <- matrix(0, 5, 5, dimnames = list(S, S))
+Pgr[1, 1] <- 1; Pgr[5, 5] <- 1
+for (i in 2:4) { Pgr[i, i + 1] <- p; Pgr[i, i - 1] <- 1 - p }
+round(mat_pow(Pgr, 500), 6)
+```
+
+The limiting matrix has mass only on the absorbing states 0 and 4. Check against the textbook closed form $\Pr(\text{reach } 4 \mid i) = \frac{1 - (q/p)^i}{1 - (q/p)^4}$ and against $B = NR$:
+
+```{r}
+q <- 1 - p; i <- 1:3
+closed_form <- (1 - (q / p)^i) / (1 - (q / p)^4)
+trans <- 2:4; absb <- c(1, 5)
+Ngr <- solve(diag(3) - Pgr[trans, trans])
+Bgr <- Ngr %*% Pgr[trans, absb]
+round(cbind(closed_form, B_matrix = Bgr[, 2], P_500 = mat_pow(Pgr, 500)[trans, 5]), 8)
+rowSums(Ngr)   # expected number of steps before absorption from 1, 2, 3 dollars
+```
+
+# Step 11: A reusable one-call diagnostic
+
+```{r}
+analyze_chain <- function(P) {
+  stopifnot(is_stochastic(P))
+  irr <- is_irreducible(P)
+  per <- if (irr) period(P, 1) else NA
+  out <- list(irreducible = irr, period = per,
+              regular = is_regular(P),
+              eigenvalue_moduli = round(sort(Mod(eigen(P)$values), decreasing = TRUE), 6))
+  if (irr) out$stationary <- round(stationary_solve(P), 6)
+  out$verdict <- if (out$regular) "Unique limiting distribution = stationary distribution"
+    else if (irr) "Unique stationary distribution, but no limit (periodic); use Cesaro averages"
+    else "Reducible: limit (if any) depends on the start; analyse classes separately"
+  out
+}
+analyze_chain(P)$verdict
+analyze_chain(Pcyc)$verdict
+analyze_chain(Pred)$verdict
+str(analyze_chain(P))
+```
+
+# Summary table
+
+| Chain type | Stationary $\pi$ | $\lim P^n$ | What to compute in R |
+|---|---|---|---|
+| Irreducible + aperiodic (regular) | unique | exists, every row $=\pi$ | `stationary_solve(P)` or eigenvector |
+| Irreducible + periodic | unique | does not exist | Cesàro average, or lazy chain |
+| Reducible | not unique | may exist, rows differ | class-wise $\pi$ + absorption $B=NR$ |
+| Absorbing | mass on absorbing states | exists | $N=(I-Q)^{-1}$, $B=NR$ |
+
+# Exercises
+
+1. Change `P[1, ]` to `c(0.9, 0.05, 0.05)`. Predict whether $|\lambda_2|$ goes up or down, then check it and the mixing time with the code in Step 5.
+2. Build a 5-state random walk on a cycle. Show it is periodic, then fix it with a lazy chain and compute $t_{mix}(1/4)$.
+3. In the gambler's ruin, find the $p$ that gives a 50% chance of reaching 4 from 2. (Hint: by symmetry; then confirm with `Bgr`.)
+4. Use `simulate_chain` with 1,000, 10,000 and 100,000 steps and plot the max error of `pi_sim` vs `pi_lin`. Does it shrink like $1/\sqrt{n}$?
+
+```{r}
+sessionInfo()$R.version$version.string
+```
